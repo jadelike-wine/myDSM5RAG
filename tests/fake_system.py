@@ -42,6 +42,7 @@ class FakeRAGSystem:
         initialized: bool = True,
         query_error: str | None = None,
         stream_chunks: List[str] | None = None,
+        stream_without_streaming_response: bool = False,
     ) -> None:
         self.config = RagConfig()
         self.index_built = index_built
@@ -49,6 +50,20 @@ class FakeRAGSystem:
         self.initialized = initialized
         self.query_error = query_error
         self.stream_chunks = stream_chunks or ["第一段", "第二段", "第三段"]
+        # 为 True 时即便请求 stream=True 也只返回普通结果字典（没有
+        # "streaming_response" 键），用来覆盖 api.py 的 default_stream 兜底分支。
+        self.stream_without_streaming_response = stream_without_streaming_response
+        # 各端点的错误注入点：放的是异常实例，因此可以精确控制 400 (ValueError /
+        # FileNotFoundError) 与 500 (RuntimeError) 两条映射分支。
+        self.index_diff_error: BaseException | None = None
+        self.list_documents_error: BaseException | None = None
+        self.build_index_error: BaseException | None = None
+        self.keyword_search_error: BaseException | None = None
+        self.batch_query_error: BaseException | None = None
+        self.set_params_error: BaseException | None = None
+        # 与 query_error 互补：query_error 固定抛 RuntimeError(→500)，
+        # query_exception 可以精确注入 ValueError(→400)。
+        self.query_exception: BaseException | None = None
         self.default_mode = "HYBRID"
         self.default_top_k = 5
         self.default_vector_weight = 0.7
@@ -101,6 +116,8 @@ class FakeRAGSystem:
         )
 
     async def list_documents(self) -> Dict[str, Any]:
+        if self.list_documents_error:
+            raise self.list_documents_error
         return {
             "total_documents": self.total_documents,
             "documents": [
@@ -137,7 +154,12 @@ class FakeRAGSystem:
         self.queries.append(request)
         if self.query_error:
             raise RuntimeError(self.query_error)
+        if self.query_exception:
+            raise self.query_exception
         if request.stream:
+            if self.stream_without_streaming_response:
+                # 模拟不返回 "streaming_response" 的实现（api.py 需要自己兜底成流）
+                return self._answer(request.question, request.mode, request.similarity_top_k)
             return self._stream(request, verbose)
         result = self._answer(request.question, request.mode, request.similarity_top_k)
         if verbose if verbose is not None else request.verbose:
@@ -204,6 +226,8 @@ class FakeRAGSystem:
         }
 
     async def keyword_search(self, request, verbose: bool | None = None) -> Dict[str, Any]:
+        if self.keyword_search_error:
+            raise self.keyword_search_error
         include_full = request.verbose if verbose is None else bool(verbose)
         item = {
             "rank": 1,
@@ -229,6 +253,8 @@ class FakeRAGSystem:
         }
 
     async def batch_query(self, request) -> Dict[str, Any]:
+        if self.batch_query_error:
+            raise self.batch_query_error
         return {
             "mode": request.mode,
             "results": [
@@ -247,6 +273,8 @@ class FakeRAGSystem:
         similarity_top_k: int | None = None,
         vector_weight: float | None = None,
     ) -> tuple:
+        if self.set_params_error:
+            raise self.set_params_error
         if mode is not None:
             if mode not in VALID_MODES:
                 raise ValueError(f"无效的检索模式: {mode}")
@@ -263,6 +291,8 @@ class FakeRAGSystem:
 
     async def build_index(self, force_rebuild: bool = False) -> Dict[str, Any]:
         self.rebuild_calls.append(force_rebuild)
+        if self.build_index_error:
+            raise self.build_index_error
         return {
             "status": "built" if force_rebuild else "loaded",
             "message": "索引构建成功",
@@ -273,6 +303,8 @@ class FakeRAGSystem:
         }
 
     async def index_diff(self) -> Dict[str, Any]:
+        if self.index_diff_error:
+            raise self.index_diff_error
         return {
             "manifest_present": True,
             "up_to_date": True,

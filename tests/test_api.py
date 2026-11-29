@@ -10,9 +10,14 @@
     embedding 模型并碰真实索引目录）；
   - 正面断言 200/400/422/425/503 各分支，以及 NDJSON 流式的行格式与事件顺序；
   - "未初始化 → 503" 单独用不进 with 的客户端来测，不再和正常路径混在一个
-    "in (200, 503)" 里。
+    "in (200, 503)" 里；
+  - 每个端点的 400/500 映射、"query 没返回 streaming_response" 的兜底流、
+    lifespan 初始化失败、以及裸流生成器的解析失败分支都有独立用例
+    （TestErrorMapping / TestQueryStreamFallback / TestLifespanFailure /
+    TestStreamGeneratorUnit）—— 在此之前这些分支一个都没被跑过。
 """
 
+import asyncio
 import json
 
 import pytest
@@ -370,3 +375,203 @@ class TestModeAndIndexEndpoints:
         data = response.json()
         assert "up_to_date" in data
         assert "changed_since_index" in data
+
+
+class TestErrorMapping:
+    """每个端点的 400/500 映射分支都要有正面断言。
+
+    历史问题：这些分支（`except ValueError -> 400`、`except Exception -> 500`）
+    长期没有任何测试，api.py 的覆盖率因此停在 76%。异常处理器把 HTTPException
+    统一渲染成 `{"error", "status_code", "timestamp"}`，这里顺带锁死该结构，
+    避免以后换成裸 500 或把内部异常原文塞进响应体而无人察觉。
+    """
+
+    def test_index_diff_500(self, client, fake):
+        fake.index_diff_error = RuntimeError("清单损坏")
+        response = client.get("/index/diff")
+        assert response.status_code == 500
+        body = response.json()
+        assert body["status_code"] == 500
+        assert "清单损坏" in body["error"]
+
+    def test_documents_500(self, client, fake):
+        fake.list_documents_error = RuntimeError("目录不可读")
+        response = client.get("/documents")
+        assert response.status_code == 500
+        assert "目录不可读" in response.json()["error"]
+
+    @pytest.mark.parametrize(
+        "error, expected_status",
+        [
+            (FileNotFoundError("未找到支持的文档文件"), 400),
+            (ValueError("未解析到任何文档内容"), 400),
+            (RuntimeError("embedding 崩了"), 500),
+        ],
+    )
+    def test_rebuild_error_mapping(self, client, fake, error, expected_status):
+        fake.build_index_error = error
+        response = client.post("/index/rebuild?force=true&background=false")
+        assert response.status_code == expected_status
+        assert response.json()["status_code"] == expected_status
+        if expected_status == 500:
+            # 500 分支不回传内部异常原文，避免泄露实现细节
+            assert response.json()["error"] == "索引重建失败"
+
+    def test_query_400_on_value_error(self, client, fake):
+        fake.query_error = None
+        fake.query_exception = ValueError("索引未构建，请先构建索引")
+        response = client.post("/query", json=_query_payload())
+        assert response.status_code == 400
+        assert "索引未构建" in response.json()["error"]
+
+    def test_query_503_when_uninitialized(self, uninit_client):
+        assert uninit_client.post("/query", json=_query_payload()).status_code == 503
+
+    def test_keyword_search_503_when_index_not_built(self, client, fake):
+        fake.index_built = False
+        response = client.post("/search/keyword", json={"keyword": "296.3x"})
+        assert response.status_code == 503
+        assert response.json()["error"] == "索引未构建"
+
+    @pytest.mark.parametrize(
+        "error, expected_status, expected_detail",
+        [
+            (ValueError("关键词非法"), 400, "关键词非法"),
+            (RuntimeError("BM25 崩了"), 500, None),
+        ],
+    )
+    def test_keyword_search_error_mapping(
+        self, client, fake, error, expected_status, expected_detail
+    ):
+        fake.keyword_search_error = error
+        response = client.post("/search/keyword", json={"keyword": "296.3x"})
+        assert response.status_code == expected_status
+        if expected_detail:
+            assert response.json()["error"] == expected_detail
+        else:
+            assert response.json()["error"] == "关键词搜索失败: BM25 崩了"
+
+    def test_batch_query_503_when_index_not_built(self, client, fake):
+        fake.index_built = False
+        response = client.post("/query/batch", json={"questions": ["问题1"]})
+        assert response.status_code == 503
+        assert response.json()["error"] == "索引未构建"
+
+    @pytest.mark.parametrize(
+        "error, expected_status",
+        [
+            (ValueError("批量参数非法"), 400),
+            (RuntimeError("批量崩了"), 500),
+        ],
+    )
+    def test_batch_query_error_mapping(self, client, fake, error, expected_status):
+        fake.batch_query_error = error
+        response = client.post("/query/batch", json={"questions": ["问题1"]})
+        assert response.status_code == expected_status
+        assert response.json()["status_code"] == expected_status
+
+    @pytest.mark.parametrize(
+        "error, expected_status",
+        [
+            (ValueError("similarity_top_k 必须在 1~20 之间"), 400),
+            (RuntimeError("参数更新崩了"), 500),
+        ],
+    )
+    def test_mode_change_error_mapping(self, client, fake, error, expected_status):
+        fake.set_params_error = error
+        response = client.post("/mode/change?mode=HYBRID&similarity_top_k=5")
+        assert response.status_code == expected_status
+        assert response.json()["status_code"] == expected_status
+
+    def test_general_exception_handler_shape(self):
+        """未处理异常统一渲染成 500 JSON（返回异常消息，但不回堆栈）。"""
+        response = asyncio.run(api.general_exception_handler(None, RuntimeError("boom")))
+        assert response.status_code == 500
+        body = json.loads(response.body)
+        assert body["error"] == "服务器内部错误"
+        assert body["detail"] == "boom"
+        assert "timestamp" in body
+
+
+class TestQueryStreamFallback:
+    """`rag_system.query(stream=True)` 没返回 streaming_response 时，端点必须自己兜底成流。"""
+
+    def test_default_stream_emits_three_events(self, client, fake):
+        fake.stream_without_streaming_response = True
+        with client.stream("POST", "/query", json=_query_payload(stream=True)) as response:
+            assert response.status_code == 200
+            assert response.headers["content-type"].startswith("application/x-ndjson")
+            raw = response.read().decode("utf-8")
+
+        events = [json.loads(line) for line in raw.split("\n") if line]
+        assert [e["event"] for e in events] == [
+            "query_started",
+            "answer_chunk",
+            "query_completed",
+        ]
+        assert events[0]["question"].startswith("What are the diagnostic criteria")
+        assert events[1]["chunk"].startswith("基于 DSM-5 的回答")
+        assert events[1]["is_complete"] is True
+
+
+class TestStreamGeneratorUnit:
+    """simple_stream_generator 的两个错误分支：error 事件与无法解析的块。"""
+
+    @staticmethod
+    def _gen(chunks):
+        async def generate():
+            for chunk in chunks:
+                yield chunk
+
+        return generate()
+
+    def test_renders_error_event(self):
+        async def collect():
+            return [
+                piece
+                async for piece in api.simple_stream_generator(
+                    self._gen([json.dumps({"event": "error", "error": "索引未就绪"})])
+                )
+            ]
+
+        assert asyncio.run(collect()) == ["错误: 索引未就绪\n"]
+
+    def test_reports_unparseable_chunk_instead_of_raising(self):
+        async def collect():
+            return [piece async for piece in api.simple_stream_generator(self._gen(["not-json"]))]
+
+        pieces = asyncio.run(collect())
+        assert len(pieces) == 1
+        assert pieces[0].startswith("解析错误:")
+        assert "not-json" in pieces[0]
+
+
+class TestLifespanFailure:
+    def test_init_failure_propagates_and_leaves_system_none(self, monkeypatch):
+        """初始化失败必须抛出去（让进程退出），而不是静默起一个半死服务。"""
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("embedding 模型加载失败")
+
+        monkeypatch.setattr(api, "DeepSeekRAGSystem", boom)
+        monkeypatch.setattr(api, "rag_system", None)
+        with pytest.raises(RuntimeError, match="embedding 模型加载失败"), TestClient(api.app):
+            pass
+        assert api.rag_system is None
+
+
+class TestRootAndOpenAPI:
+    def test_root_reports_unknown_before_lifespan(self, uninit_client):
+        response = uninit_client.get("/")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "uninitialized"
+        assert data["index_status"] == "unknown"
+        assert data["document_count"] == 0
+
+    def test_openapi_schema_is_cached(self, client):
+        first = client.get("/openapi.json").json()
+        second = client.get("/openapi.json").json()
+        assert first == second
+        # 第二次请求命中的是 `if app.openapi_schema: return` 的缓存分支
+        assert api.app.openapi_schema is not None
