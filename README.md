@@ -307,13 +307,13 @@ Dropping new files into `DOCUMENTS_PATH` is not enough on its own — the runnin
 
 ```bash
 # see whether the index is behind the documents
-curl -s localhost:8000/index/diff
+curl -s localhost:8031/index/diff
 
 # rebuild in the background (returns 202 immediately; poll /index/status)
-curl -s -X POST "localhost:8000/index/rebuild?force=false"
+curl -s -X POST "localhost:8031/index/rebuild?force=false"
 
 # small corpora only: wait for the result inline
-curl -s -X POST "localhost:8000/index/rebuild?force=true&background=false"
+curl -s -X POST "localhost:8031/index/rebuild?force=true&background=false"
 ```
 
 `build_index()` re-scans the documents and compares each file's sha256 (plus chunking-related config) against `PERSIST_DIR/index_manifest.json`. Nothing changed → the existing index is loaded (no re-embedding). Something changed → the index is rebuilt and the manifest is rewritten. Note the rebuild re-embeds the whole corpus; per-document incremental embedding is not implemented yet.

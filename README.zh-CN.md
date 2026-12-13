@@ -307,13 +307,13 @@ myDSM5RAG/
 
 ```bash
 # 看索引是否落后于文档目录
-curl -s localhost:8000/index/diff
+curl -s localhost:8031/index/diff
 
 # 后台重建（立即返回 202，用 /index/status 轮询进度）
-curl -s -X POST "localhost:8000/index/rebuild?force=false"
+curl -s -X POST "localhost:8031/index/rebuild?force=false"
 
 # 小语料可以同步等结果
-curl -s -X POST "localhost:8000/index/rebuild?force=true&background=false"
+curl -s -X POST "localhost:8031/index/rebuild?force=true&background=false"
 ```
 
 `build_index()` 会重新扫描文档目录，并把每个文件的 sha256（以及影响切分的配置）与 `PERSIST_DIR/index_manifest.json` 比对：没有任何变化就直接加载现有索引（不重复算 embedding）；有变化才重建并重写清单。注意重建仍是整库重新 embedding，按文档粒度的增量 embedding 尚未实现。
